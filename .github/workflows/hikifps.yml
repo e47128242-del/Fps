@@ -28,7 +28,7 @@ jobs:
                       dyn = reinterpret_cast<const ElfW(Dyn) *>(base + info->dlpi_phdr[i].p_vaddr);
               if (!dyn) return 0;
               ElfW(Addr) sym = 0, str = 0, rel[2] = {0, 0};
-              size_t size[2] = {0, 0}, strsz = 0;
+              size_t size[2] = {0, 0}, strsz = 0, relaent = sizeof(ElfW(Rela));
               auto at = [base](ElfW(Addr) p) { return p < base ? base + p : p; }; // bionic leaves these unrelocated
               for (; dyn->d_tag != DT_NULL; dyn++) {
                   switch (dyn->d_tag) {
@@ -39,24 +39,28 @@ jobs:
                       case DT_PLTRELSZ: size[0] = dyn->d_un.d_val; break;
                       case DT_RELA: rel[1] = at(dyn->d_un.d_ptr); break;
                       case DT_RELASZ: size[1] = dyn->d_un.d_val; break;
+                      case DT_RELAENT: if (dyn->d_un.d_val >= sizeof(ElfW(Rela))) relaent = dyn->d_un.d_val; break;
                   }
               }
-              if (!sym || !str) return 0;
+              if (!sym || !str || relaent == 0) return 0;
               const long page = sysconf(_SC_PAGESIZE);
               if (page <= 0) return 0;
               const uintptr_t pagemask = ~static_cast<uintptr_t>(page - 1);
               for (int t = 0; t < 2; t++) {
-                  const ElfW(Rela) *r = reinterpret_cast<const ElfW(Rela) *>(rel[t]);
-                  for (size_t i = 0; r && i < size[t] / sizeof(ElfW(Rela)); i++) {
-                      const size_t index = ELF64_R_SYM(r[i].r_info);
+                  const uint8_t *baseRel = reinterpret_cast<const uint8_t *>(rel[t]);
+                  if (!baseRel || size[t] < relaent) continue;
+                  const size_t count = size[t] / relaent;
+                  for (size_t i = 0; i < count; i++) {
+                      const ElfW(Rela) *r = reinterpret_cast<const ElfW(Rela) *>(baseRel + i * relaent);
+                      const size_t index = ELF64_R_SYM(r->r_info);
                       if (!index) continue;
                       const ElfW(Sym) *s = reinterpret_cast<const ElfW(Sym) *>(sym) + index;
                       if (strsz && s->st_name >= strsz) continue;
                       if (strcmp(reinterpret_cast<const char *>(str) + s->st_name, h->name) != 0) continue;
-                      void **slot = reinterpret_cast<void **>(base + r[i].r_offset);
+                      void **slot = reinterpret_cast<void **>(base + r->r_offset);
                       if (!slot || *slot == h->hook) continue;
                       void *start = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(slot) & pagemask);
-                      if (mprotect(start, page, PROT_READ | PROT_WRITE) != 0) continue;
+                      if (mprotect(start, static_cast<size_t>(page), PROT_READ | PROT_WRITE) != 0) continue;
                       if (!*h->original) *h->original = *slot;
                       *slot = h->hook;
                       h->patched++;
@@ -66,7 +70,7 @@ jobs:
           }
           END
           cat > fps.cpp <<'END'
-          // HIKI Client native OpenGL ES 3.0 post-processing & frame telemetry hook.
+          // HIKI Client native OpenGL ES 3.0 post-processing, gyroscope screen tilt & frame telemetry hook.
           // Wraps the game's eglSwapBuffers import via GOT patching (see got_hook.h).
           #include <EGL/egl.h>
           #include <GLES3/gl3.h>
@@ -87,12 +91,12 @@ jobs:
           static std::atomic<int64_t> gMaxUs{0};
           static std::atomic<int> gFpsCap{0}; // 0 = unlimited
 
-          // Effect targets (set from Java UI thread)
+          // Effect targets (set from Java UI / sensor thread)
           static std::atomic<float> gZoomTarget{1.0f};
           static std::atomic<float> gLightTarget{0.0f};
           static std::atomic<float> gBlur{0.0f};        // 0..0.85
-          static std::atomic<float> gSaturation{1.0f};  // 0..2.0
-          static std::atomic<float> gContrast{1.0f};    // 0.5..1.8
+          static std::atomic<float> gSaturation{1.0f};  // 0..2.2
+          static std::atomic<float> gContrast{1.0f};    // 0.4..2.0
           static std::atomic<float> gSharpness{0.0f};   // 0..1.0
           static std::atomic<float> gVignette{0.0f};    // 0..1.0
           static std::atomic<float> gChromatic{0.0f};   // 0..1.0
@@ -106,12 +110,23 @@ jobs:
           static std::atomic<int>   gScope{0};          // 0 or 1
           static std::atomic<int>   gCrispZoom{0};      // 0 or 1
           static std::atomic<int>   gTintRgb{0xFFFFFF};
-          static std::atomic<float> gTintAmount{0.0f};  // 0..1
+          static std::atomic<float> gTintAmount{0.0f};  // 0..0.85
+
+          // Gyroscope screen-tilt targets (v3)
+          static std::atomic<float> gTiltRollDeg{0.0f};   // -25..25 deg
+          static std::atomic<float> gTiltShiftX{0.0f};    // -0.08..0.08 UV
+          static std::atomic<float> gTiltShiftY{0.0f};    // -0.08..0.08 UV
+          static std::atomic<int>   gTiltAutoZoom{1};     // 1 = hide black corners automatically
+          static std::atomic<float> gTiltTau{0.065f};     // smoothing time constant (seconds)
+
+          static float clampf(float v, float lo, float hi) {
+              return v < lo ? lo : (v > hi ? hi : v);
+          }
 
           static float ease(float now, float target, float dt, float tau) {
-              if (dt <= 0.0f) return target;
+              if (dt <= 0.0f || tau <= 0.001f) return target;
               const float next = now + (target - now) * (1.0f - expf(-dt / tau));
-              return fabsf(target - next) < 0.002f ? target : next;
+              return fabsf(target - next) < 0.0005f ? target : next;
           }
 
           static GLuint compile_shader(GLenum type, const char *src) {
@@ -159,11 +174,13 @@ jobs:
           struct PostParams {
               float zoom, light, blur, sat, con, sharp, vig, chrom, nv, gray, sepia, scan, warm, pix, tintAmt;
               float tintR, tintG, tintB;
-              int invert, scope, crisp;
+              float tiltRollRad, tiltShiftX, tiltShiftY;
+              int invert, scope, crisp, tiltAutoZoom;
           };
 
           static bool needs_post(const PostParams &p) {
               return p.zoom > 1.002f || p.light > 0.002f || p.blur > 0.002f
+                  || fabsf(p.tiltRollRad) > 0.0008f || fabsf(p.tiltShiftX) > 0.0005f || fabsf(p.tiltShiftY) > 0.0005f
                   || fabsf(p.sat - 1.0f) > 0.005f || fabsf(p.con - 1.0f) > 0.005f
                   || p.sharp > 0.002f || p.vig > 0.002f || p.chrom > 0.002f
                   || p.nv > 0.002f || p.gray > 0.002f || p.sepia > 0.002f
@@ -206,23 +223,38 @@ jobs:
               "uniform float uNv,uGray,uSepia,uScan,uWarm,uPix,uInvert,uScope;\n"
               "uniform vec3 uTintColor;\n"
               "uniform float uTintAmt;\n"
+              "uniform float uTiltCos,uTiltSin;\n"
+              "uniform vec2 uTiltShift;\n"
+              "uniform float uAspect;\n"
               "void main(){\n"
-              "  vec2 uv=(vUv-0.5)/uZoom+0.5;\n"
+              "  vec2 p=vUv-0.5;\n"
+              "  vec2 uv;\n"
+              "  if(abs(uTiltSin)>0.0001){\n"
+              "    vec2 pa=vec2(p.x*uAspect,p.y);\n"
+              "    pa=vec2(pa.x*uTiltCos-pa.y*uTiltSin,pa.x*uTiltSin+pa.y*uTiltCos);\n"
+              "    pa/=uZoom;\n"
+              "    uv=vec2(pa.x/uAspect,pa.y)+0.5+uTiltShift;\n"
+              "  }else{\n"
+              "    uv=p/uZoom+0.5+uTiltShift;\n"
+              "  }\n"
+              "  bool oob=(uv.x<0.0||uv.x>1.0||uv.y<0.0||uv.y>1.0);\n"
               "  if(uPix>1.5){\n"
               "    vec2 s=vec2(uPix)/max(uRes,vec2(1.0));\n"
               "    uv=(floor(uv/s)+0.5)*s;\n"
               "  }\n"
               "  uv=clamp(uv,uTexel*0.5,1.0-uTexel*0.5);\n"
               "  vec3 col;\n"
-              "  if(uChrom>0.001){\n"
-              "    vec2 d=(vUv-0.5)*(uChrom*0.012);\n"
+              "  if(oob){\n"
+              "    col=vec3(0.0);\n"
+              "  }else if(uChrom>0.001){\n"
+              "    vec2 d=p*(uChrom*0.012);\n"
               "    col.r=texture(uTex,clamp(uv+d,0.0,1.0)).r;\n"
               "    col.g=texture(uTex,uv).g;\n"
               "    col.b=texture(uTex,clamp(uv-d,0.0,1.0)).b;\n"
               "  }else{\n"
               "    col=texture(uTex,uv).rgb;\n"
               "  }\n"
-              "  if(uSharp>0.001){\n"
+              "  if(!oob&&uSharp>0.001){\n"
               "    vec2 d=uTexel/max(uZoom,1.0);\n"
               "    vec3 b=(\n"
               "      texture(uTex,clamp(uv+vec2(d.x,0.0),0.0,1.0)).rgb+\n"
@@ -231,55 +263,55 @@ jobs:
               "      texture(uTex,clamp(uv-vec2(0.0,d.y),0.0,1.0)).rgb)*0.25;\n"
               "    col+=(col-b)*(uSharp*1.4);\n"
               "  }\n"
-              "  if(uLight>0.001){\n"
+              "  if(!oob&&uLight>0.001){\n"
               "    col=col*(1.0+uLight)+(1.0-col)*(uLight*0.22);\n"
               "    float l=dot(col,vec3(0.299,0.587,0.114));\n"
               "    col+=vec3(uLight*0.12*(1.0-clamp(l,0.0,1.0)));\n"
               "  }\n"
-              "  if(uNv>0.001){\n"
+              "  if(!oob&&uNv>0.001){\n"
               "    vec3 nb=clamp(pow(max(col,vec3(0.0)),vec3(0.55))*1.45+0.04,0.0,1.0);\n"
               "    float nl=dot(nb,vec3(0.299,0.587,0.114));\n"
               "    col=mix(col,vec3(nl*0.22,min(1.0,nl*1.25+0.06),nl*0.28),uNv);\n"
               "  }\n"
-              "  if(abs(uWarm)>0.001){\n"
+              "  if(!oob&&abs(uWarm)>0.001){\n"
               "    col.r+=uWarm*0.09;\n"
               "    col.b-=uWarm*0.09;\n"
               "  }\n"
-              "  if(uTintAmt>0.001){\n"
+              "  if(!oob&&uTintAmt>0.001){\n"
               "    col=mix(col,col*uTintColor*1.25+uTintColor*0.12,uTintAmt);\n"
               "  }\n"
-              "  if(abs(uSat-1.0)>0.001){\n"
+              "  if(!oob&&abs(uSat-1.0)>0.001){\n"
               "    float l=dot(col,vec3(0.2126,0.7152,0.0722));\n"
               "    col=mix(vec3(l),col,uSat);\n"
               "  }\n"
-              "  if(abs(uCon-1.0)>0.001){\n"
+              "  if(!oob&&abs(uCon-1.0)>0.001){\n"
               "    col=(col-0.5)*uCon+0.5;\n"
               "  }\n"
-              "  if(uGray>0.001){\n"
+              "  if(!oob&&uGray>0.001){\n"
               "    float l=dot(col,vec3(0.299,0.587,0.114));\n"
               "    col=mix(col,vec3(l),uGray);\n"
               "  }\n"
-              "  if(uSepia>0.001){\n"
+              "  if(!oob&&uSepia>0.001){\n"
               "    vec3 sp=vec3(\n"
               "      dot(col,vec3(0.393,0.769,0.189)),\n"
               "      dot(col,vec3(0.349,0.686,0.168)),\n"
               "      dot(col,vec3(0.272,0.534,0.131)));\n"
               "    col=mix(col,sp,uSepia);\n"
               "  }\n"
-              "  if(uInvert>0.5){\n"
+              "  if(!oob&&uInvert>0.5){\n"
               "    col=vec3(1.0)-clamp(col,0.0,1.0);\n"
               "  }\n"
-              "  if(uScan>0.001){\n"
+              "  if(!oob&&uScan>0.001){\n"
               "    float sc=0.5+0.5*sin(vUv.y*uRes.y*1.5708);\n"
               "    col*=mix(1.0,0.72+0.28*sc,uScan);\n"
               "  }\n"
               "  if(uVig>0.001){\n"
-              "    float dist=length((vUv-0.5)*vec2(1.15,1.0));\n"
+              "    float dist=length(p*vec2(1.15,1.0));\n"
               "    col*=(1.0-smoothstep(0.35,0.92,dist)*uVig*0.72);\n"
               "  }\n"
               "  if(uScope>0.5&&uZoom>1.08){\n"
               "    float k=clamp((uZoom-1.08)*1.6,0.0,1.0);\n"
-              "    vec2 q=(vUv-0.5)*vec2(uRes.x/max(uRes.y,1.0),1.0);\n"
+              "    vec2 q=p*vec2(uAspect,1.0);\n"
               "    float r=length(q);\n"
               "    float m=smoothstep(0.46,0.42,r);\n"
               "    float ring=smoothstep(0.445,0.435,r)*smoothstep(0.425,0.435,r);\n"
@@ -295,11 +327,13 @@ jobs:
               static GLuint accumFbo[2] = {0, 0}, accumTex[2] = {0, 0};
               static int cw = 0, ch = 0, accumIdx = 0;
               static bool accumValid = false;
+              static GLint lastFilter = -1;
 
               static GLint uTex = -1, uTexel = -1, uRes = -1;
               static GLint uZoom = -1, uLight = -1, uSat = -1, uCon = -1, uSharp = -1, uVig = -1, uChrom = -1;
               static GLint uNv = -1, uGray = -1, uSepia = -1, uScan = -1, uWarm = -1, uPix = -1, uInvert = -1, uScope = -1;
               static GLint uTintColor = -1, uTintAmt = -1;
+              static GLint uTiltCos = -1, uTiltSin = -1, uTiltShift = -1, uAspect = -1;
               static GLint bCur = -1, bPrev = -1, bAmt = -1;
 
               EGLint w = 0, h = 0;
@@ -330,7 +364,7 @@ jobs:
 
               const GLenum caps[] = {GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE, GL_RASTERIZER_DISCARD};
               GLboolean was[6];
-              for (int i = 0; i < 6; i++) { was[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              for (int i = 0; i < 6; i++) { was[i] = glIsEnabled(caps[i]); if (was[i]) glDisable(caps[i]); }
 
               if (owner != curCtx) {
                   owner = curCtx;
@@ -343,6 +377,7 @@ jobs:
                   accumTex[0] = accumTex[1] = 0;
                   cw = ch = 0;
                   accumValid = false;
+                  lastFilter = -1;
                   if (postProg) {
                       uTex = glGetUniformLocation(postProg, "uTex");
                       uTexel = glGetUniformLocation(postProg, "uTexel");
@@ -364,6 +399,10 @@ jobs:
                       uScope = glGetUniformLocation(postProg, "uScope");
                       uTintColor = glGetUniformLocation(postProg, "uTintColor");
                       uTintAmt = glGetUniformLocation(postProg, "uTintAmt");
+                      uTiltCos = glGetUniformLocation(postProg, "uTiltCos");
+                      uTiltSin = glGetUniformLocation(postProg, "uTiltSin");
+                      uTiltShift = glGetUniformLocation(postProg, "uTiltShift");
+                      uAspect = glGetUniformLocation(postProg, "uAspect");
                   }
                   if (blurProg) {
                       bCur = glGetUniformLocation(blurProg, "uCur");
@@ -378,10 +417,13 @@ jobs:
                       srcTex = make_tex(w, h);
                       glBindFramebuffer(GL_DRAW_FRAMEBUFFER, srcFbo);
                       glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcTex, 0);
-                      if (accumTex[0]) glDeleteTextures(2, accumTex);
-                      accumTex[0] = accumTex[1] = 0;
+                      if (accumTex[0]) {
+                          glDeleteTextures(2, accumTex);
+                          accumTex[0] = accumTex[1] = 0;
+                      }
                       cw = w; ch = h;
                       accumValid = false;
+                      lastFilter = -1;
                   }
 
                   // Copy finished game frame from default backbuffer into srcTex
@@ -428,7 +470,26 @@ jobs:
                       accumIdx = curIdx;
                       inputTex = accumTex[curIdx];
                   } else {
+                      // Free unused motion-blur accumulation textures to save mobile GPU RAM
+                      if (accumTex[0]) {
+                          glDeleteTextures(2, accumTex);
+                          accumTex[0] = accumTex[1] = 0;
+                      }
                       accumValid = false;
+                  }
+
+                  const float aspect = static_cast<float>(w) / fmaxf(static_cast<float>(h), 1.0f);
+                  float effectiveZoom = p.zoom;
+                  if (p.tiltAutoZoom && (fabsf(p.tiltRollRad) > 0.0008f || fabsf(p.tiltShiftX) > 0.0005f || fabsf(p.tiltShiftY) > 0.0005f)) {
+                      const float absA = fabsf(p.tiltRollRad);
+                      const float ca = cosf(absA), sa = sinf(absA);
+                      const float zx = ca + sa / aspect;
+                      const float zy = ca + sa * aspect;
+                      const float rotZ = fmaxf(zx, zy);
+                      const float maxShift = fmaxf(fabsf(p.tiltShiftX), fabsf(p.tiltShiftY));
+                      const float margin = fmaxf(0.10f, 1.0f - 2.0f * maxShift);
+                      const float safeZ = rotZ / margin + 0.004f;
+                      if (safeZ > effectiveZoom) effectiveZoom = safeZ;
                   }
 
                   // Draw final combined post-processing pass onto default backbuffer
@@ -437,12 +498,15 @@ jobs:
                   glActiveTexture(GL_TEXTURE0);
                   glBindSampler(0, 0);
                   glBindTexture(GL_TEXTURE_2D, inputTex);
-                  const GLint filter = (p.crisp && p.zoom > 1.05f) ? GL_NEAREST : GL_LINEAR;
-                  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                  const GLint filter = (p.crisp && effectiveZoom > 1.05f && fabsf(p.tiltRollRad) < 0.001f) ? GL_NEAREST : GL_LINEAR;
+                  if (filter != lastFilter || inputTex != srcTex) {
+                      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                      lastFilter = filter;
+                  }
                   glUniform1i(uTex, 0);
                   glUniform2f(uTexel, 1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h));
                   glUniform2f(uRes, static_cast<float>(w), static_cast<float>(h));
-                  glUniform1f(uZoom, p.zoom);
+                  glUniform1f(uZoom, effectiveZoom);
                   glUniform1f(uLight, p.light);
                   glUniform1f(uSat, p.sat);
                   glUniform1f(uCon, p.con);
@@ -459,6 +523,10 @@ jobs:
                   glUniform1f(uScope, p.scope ? 1.0f : 0.0f);
                   glUniform3f(uTintColor, p.tintR, p.tintG, p.tintB);
                   glUniform1f(uTintAmt, p.tintAmt);
+                  glUniform1f(uTiltCos, cosf(p.tiltRollRad));
+                  glUniform1f(uTiltSin, sinf(p.tiltRollRad));
+                  glUniform2f(uTiltShift, p.tiltShiftX, p.tiltShiftY);
+                  glUniform1f(uAspect, aspect);
                   glDrawArrays(GL_TRIANGLES, 0, 3);
               }
 
@@ -476,13 +544,14 @@ jobs:
               glViewport(oldView[0], oldView[1], oldView[2], oldView[3]);
               glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
               glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
-              for (int i = 0; i < 6; i++) { if (was[i]) glEnable(caps[i]); else glDisable(caps[i]); }
+              for (int i = 0; i < 6; i++) { if (was[i]) glEnable(caps[i]); }
           }
 
           static unsigned int counted_swap(void *display, void *surface) {
               static double lastSec = 0.0;
               static int64_t nextFrameNs = 0;
               static float curZoom = 1.0f, curLight = 0.0f, curNv = 0.0f;
+              static float curRollRad = 0.0f, curShiftX = 0.0f, curShiftY = 0.0f;
 
               timespec ts;
               clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -521,9 +590,15 @@ jobs:
               lastSec = nowSec;
               gFrames.fetch_add(1, std::memory_order_relaxed);
 
-              curZoom = ease(curZoom, gZoomTarget.load(std::memory_order_relaxed), dt, 0.14f);
-              curLight = ease(curLight, gLightTarget.load(std::memory_order_relaxed), dt, 0.16f);
-              curNv = ease(curNv, gNightVis.load(std::memory_order_relaxed), dt, 0.18f);
+              curZoom = ease(curZoom, gZoomTarget.load(std::memory_order_relaxed), dt, 0.12f);
+              curLight = ease(curLight, gLightTarget.load(std::memory_order_relaxed), dt, 0.14f);
+              curNv = ease(curNv, gNightVis.load(std::memory_order_relaxed), dt, 0.16f);
+
+              const float tiltTau = clampf(gTiltTau.load(std::memory_order_relaxed), 0.015f, 0.35f);
+              const float targetRollRad = gTiltRollDeg.load(std::memory_order_relaxed) * 0.01745329252f;
+              curRollRad = ease(curRollRad, targetRollRad, dt, tiltTau);
+              curShiftX = ease(curShiftX, gTiltShiftX.load(std::memory_order_relaxed), dt, tiltTau);
+              curShiftY = ease(curShiftY, gTiltShiftY.load(std::memory_order_relaxed), dt, tiltTau);
 
               const int rgb = gTintRgb.load(std::memory_order_relaxed);
               PostParams pp;
@@ -545,9 +620,13 @@ jobs:
               pp.tintR = ((rgb >> 16) & 0xFF) / 255.0f;
               pp.tintG = ((rgb >> 8) & 0xFF) / 255.0f;
               pp.tintB = (rgb & 0xFF) / 255.0f;
+              pp.tiltRollRad = curRollRad;
+              pp.tiltShiftX = curShiftX;
+              pp.tiltShiftY = curShiftY;
               pp.invert = gInvert.load(std::memory_order_relaxed);
               pp.scope = gScope.load(std::memory_order_relaxed);
               pp.crisp = gCrispZoom.load(std::memory_order_relaxed);
+              pp.tiltAutoZoom = gTiltAutoZoom.load(std::memory_order_relaxed);
 
               if (needs_post(pp)) {
                   apply_post(display, surface, pp);
@@ -589,15 +668,24 @@ jobs:
           }
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_apiVersion(JNIEnv *, jclass) {
-              return 2;
+              return 3;
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_zoomTo(JNIEnv *, jclass, jfloat z) {
-              gZoomTarget = z < 1.0f ? 1.0f : (z > 8.0f ? 8.0f : z);
+              gZoomTarget = clampf(z, 1.0f, 8.0f);
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_light(JNIEnv *, jclass, jfloat level) {
-              gLightTarget = level < 0.0f ? 0.0f : (level > 1.5f ? 1.5f : level);
+              gLightTarget = clampf(level, 0.0f, 1.5f);
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setGyro(
+                  JNIEnv *, jclass, jfloat rollDeg, jfloat shiftX, jfloat shiftY, jint autoZoom, jfloat smoothTau) {
+              gTiltRollDeg = clampf(rollDeg, -25.0f, 25.0f);
+              gTiltShiftX = clampf(shiftX, -0.08f, 0.08f);
+              gTiltShiftY = clampf(shiftY, -0.08f, 0.08f);
+              gTiltAutoZoom = autoZoom ? 1 : 0;
+              gTiltTau = clampf(smoothTau, 0.015f, 0.35f);
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setPost(
@@ -608,21 +696,21 @@ jobs:
                   jfloat warm, jfloat pix, jint invert,
                   jint tintRgb, jfloat tintAmt,
                   jint scope, jint crispZoom, jint fpsCap) {
-              gBlur = blur < 0.0f ? 0.0f : (blur > 0.85f ? 0.85f : blur);
-              gSaturation = sat < 0.0f ? 0.0f : (sat > 2.2f ? 2.2f : sat);
-              gContrast = con < 0.4f ? 0.4f : (con > 2.0f ? 2.0f : con);
-              gSharpness = sharp < 0.0f ? 0.0f : (sharp > 1.0f ? 1.0f : sharp);
-              gVignette = vig < 0.0f ? 0.0f : (vig > 1.0f ? 1.0f : vig);
-              gChromatic = chrom < 0.0f ? 0.0f : (chrom > 1.0f ? 1.0f : chrom);
-              gNightVis = nv < 0.0f ? 0.0f : (nv > 1.0f ? 1.0f : nv);
-              gGrayscale = gray < 0.0f ? 0.0f : (gray > 1.0f ? 1.0f : gray);
-              gSepia = sepia < 0.0f ? 0.0f : (sepia > 1.0f ? 1.0f : sepia);
-              gScanlines = scan < 0.0f ? 0.0f : (scan > 1.0f ? 1.0f : scan);
-              gWarmth = warm < -1.0f ? -1.0f : (warm > 1.0f ? 1.0f : warm);
-              gPixelate = pix < 1.0f ? 1.0f : (pix > 16.0f ? 16.0f : pix);
+              gBlur = clampf(blur, 0.0f, 0.85f);
+              gSaturation = clampf(sat, 0.0f, 2.2f);
+              gContrast = clampf(con, 0.4f, 2.0f);
+              gSharpness = clampf(sharp, 0.0f, 1.0f);
+              gVignette = clampf(vig, 0.0f, 1.0f);
+              gChromatic = clampf(chrom, 0.0f, 1.0f);
+              gNightVis = clampf(nv, 0.0f, 1.0f);
+              gGrayscale = clampf(gray, 0.0f, 1.0f);
+              gSepia = clampf(sepia, 0.0f, 1.0f);
+              gScanlines = clampf(scan, 0.0f, 1.0f);
+              gWarmth = clampf(warm, -1.0f, 1.0f);
+              gPixelate = clampf(pix, 1.0f, 16.0f);
               gInvert = invert ? 1 : 0;
               gTintRgb = tintRgb;
-              gTintAmount = tintAmt < 0.0f ? 0.0f : (tintAmt > 0.85f ? 0.85f : tintAmt);
+              gTintAmount = clampf(tintAmt, 0.0f, 0.85f);
               gScope = scope ? 1 : 0;
               gCrispZoom = crispZoom ? 1 : 0;
               gFpsCap = fpsCap;
