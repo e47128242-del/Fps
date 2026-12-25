@@ -61,6 +61,8 @@ jobs:
           END
           cat > fps.cpp <<'END'
           // Counts the game's frames by wrapping its eglSwapBuffers import.
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
           #include <jni.h>
           #include <atomic>
           #include "got_hook.h"
@@ -69,8 +71,116 @@ jobs:
           static void *original = nullptr;
           static std::atomic<int> frames{0};
 
+          static std::atomic<int> factor{1};
+
+          // Digital zoom: copy the centre of the finished frame aside, then stretch it back over the whole surface.
+          static void zoom_frame(void *display, void *surface, int z) {
+              static GLuint fbo = 0, color = 0;
+              static EGLContext owner = EGL_NO_CONTEXT;
+              static int cw = 0, ch = 0;
+              EGLint w = 0, h = 0;
+              eglQuerySurface(display, surface, EGL_WIDTH, &w);
+              eglQuerySurface(display, surface, EGL_HEIGHT, &h);
+              const int sw = w / z, sh = h / z;
+              if (sw <= 0 || sh <= 0) return;
+              GLint read = 0, draw = 0, renderbuffer = 0;
+              glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+              glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+              glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+              const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+              glDisable(GL_SCISSOR_TEST);
+              if (owner != eglGetCurrentContext()) { // a new context has none of our objects
+                  owner = eglGetCurrentContext();
+                  glGenFramebuffers(1, &fbo);
+                  glGenRenderbuffers(1, &color);
+                  cw = ch = 0;
+              }
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+              if (cw != sw || ch != sh) {
+                  glBindRenderbuffer(GL_RENDERBUFFER, color);
+                  glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, sw, sh);
+                  glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+                  cw = sw;
+                  ch = sh;
+              }
+              const int x = (w - sw) / 2, y = (h - sh) / 2;
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+              glBlitFramebuffer(x, y, x + sw, y + sh, 0, 0, sw, sh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+              glBlitFramebuffer(0, 0, sw, sh, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+              glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
+              if (scissor) glEnable(GL_SCISSOR_TEST);
+          }
+
+          static std::atomic<int> bright{0};
+
+          // Fullbright: one full-screen triangle that doubles every pixel (result = frame + frame * 1).
+          static void brighten_frame(void *display, void *surface) {
+              static GLuint program = 0, vao = 0;
+              static EGLContext owner = EGL_NO_CONTEXT;
+              GLint old_program = 0, old_vao = 0, old_draw = 0, view[4], src_rgb, dst_rgb, src_a, dst_a, eq_rgb, eq_a;
+              GLboolean mask[4];
+              EGLint w = 0, h = 0;
+              eglQuerySurface(display, surface, EGL_WIDTH, &w);
+              eglQuerySurface(display, surface, EGL_HEIGHT, &h);
+              glGetIntegerv(GL_CURRENT_PROGRAM, &old_program);
+              glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &old_vao);
+              glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw);
+              glGetIntegerv(GL_VIEWPORT, view);
+              glGetIntegerv(GL_BLEND_SRC_RGB, &src_rgb);
+              glGetIntegerv(GL_BLEND_DST_RGB, &dst_rgb);
+              glGetIntegerv(GL_BLEND_SRC_ALPHA, &src_a);
+              glGetIntegerv(GL_BLEND_DST_ALPHA, &dst_a);
+              glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq_rgb);
+              glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eq_a);
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+              const GLenum caps[] = {GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE, GL_RASTERIZER_DISCARD};
+              GLboolean was[6];
+              for (int i = 0; i < 6; i++) { was[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              if (owner != eglGetCurrentContext()) {
+                  owner = eglGetCurrentContext();
+                  const char *vs = "#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+                  const char *fs = "#version 300 es\nprecision mediump float;out vec4 c;void main(){c=vec4(1.0);}";
+                  const GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+                  glShaderSource(v, 1, &vs, nullptr);
+                  glShaderSource(f, 1, &fs, nullptr);
+                  glCompileShader(v);
+                  glCompileShader(f);
+                  program = glCreateProgram();
+                  glAttachShader(program, v);
+                  glAttachShader(program, f);
+                  glLinkProgram(program);
+                  glDeleteShader(v);
+                  glDeleteShader(f);
+                  glGenVertexArrays(1, &vao);
+              }
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+              glViewport(0, 0, w, h);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+              glEnable(GL_BLEND);
+              glBlendEquation(GL_FUNC_ADD);
+              glBlendFunc(GL_DST_COLOR, GL_ONE);
+              glUseProgram(program);
+              glBindVertexArray(vao);
+              glDrawArrays(GL_TRIANGLES, 0, 3);
+              glBindVertexArray(old_vao);
+              glUseProgram(old_program);
+              glBlendFuncSeparate(src_rgb, dst_rgb, src_a, dst_a);
+              glBlendEquationSeparate(eq_rgb, eq_a);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              glViewport(view[0], view[1], view[2], view[3]);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw);
+              for (int i = 0; i < 6; i++) { if (was[i]) glEnable(caps[i]); else glDisable(caps[i]); }
+          }
+
           static unsigned int counted_swap(void *display, void *surface) {
               frames++;
+              if (bright.load()) brighten_frame(display, surface);
+              const int z = factor.load();
+              if (z > 1) zoom_frame(display, surface, z);
               return reinterpret_cast<Swap>(original)(display, surface);
           }
 
@@ -86,10 +196,18 @@ jobs:
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_take(JNIEnv *, jclass) {
               return frames.exchange(0);
           }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_zoom(JNIEnv *, jclass, jint z) {
+              factor = z;
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_bright(JNIEnv *, jclass, jboolean on) {
+              bright = on;
+          }
           END
       - name: Compile
         run: |
-          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ -shared -fPIC -O2 -std=c++11 -static-libstdc++ fps.cpp -o libhikifps.so
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ -shared -fPIC -O2 -std=c++11 -static-libstdc++ fps.cpp -o libhikifps.so -lEGL -lGLESv3
       - uses: actions/upload-artifact@v4
         with:
           name: libhikifps
