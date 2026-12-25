@@ -20,7 +20,8 @@ jobs:
 
           static int patch_library(struct dl_phdr_info *info, size_t, void *arg) {
               Hook *h = static_cast<Hook *>(arg);
-              if (!info->dlpi_name || !strstr(info->dlpi_name, h->where) || strstr(info->dlpi_name, "libhikifps")) return 0;
+              if (!info->dlpi_name || strstr(info->dlpi_name, "libhikifps")) return 0;
+              if (!strstr(info->dlpi_name, h->where) && !strstr(info->dlpi_name, "libminecraftpe")) return 0;
               const ElfW(Addr) base = info->dlpi_addr;
               const ElfW(Dyn) *dyn = nullptr;
               for (int i = 0; i < info->dlpi_phnum; i++)
@@ -52,34 +53,360 @@ jobs:
                   const size_t count = size[t] / relaent;
                   for (size_t i = 0; i < count; i++) {
                       const ElfW(Rela) *r = reinterpret_cast<const ElfW(Rela) *>(baseRel + i * relaent);
+          #ifdef __aarch64__
+                      const size_t rtype = ELF64_R_TYPE(r->r_info);
+                      if (rtype != R_AARCH64_JUMP_SLOT && rtype != R_AARCH64_GLOB_DAT
+                          && !(rtype == R_AARCH64_ABS64 && r->r_addend == 0)) continue;
+          #endif
                       const size_t index = ELF64_R_SYM(r->r_info);
                       if (!index) continue;
                       const ElfW(Sym) *s = reinterpret_cast<const ElfW(Sym) *>(sym) + index;
                       if (strsz && s->st_name >= strsz) continue;
                       if (strcmp(reinterpret_cast<const char *>(str) + s->st_name, h->name) != 0) continue;
                       void **slot = reinterpret_cast<void **>(base + r->r_offset);
-                      if (!slot || *slot == h->hook) continue;
+                      if (!slot) continue;
+                      void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+                      if (cur == h->hook) continue;
                       void *start = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(slot) & pagemask);
                       if (mprotect(start, static_cast<size_t>(page), PROT_READ | PROT_WRITE) != 0) continue;
-                      if (!*h->original) *h->original = *slot;
-                      *slot = h->hook;
+                      if (cur && !__atomic_load_n(h->original, __ATOMIC_ACQUIRE)) {
+                          __atomic_store_n(h->original, cur, __ATOMIC_RELEASE);
+                      }
+                      __atomic_store_n(slot, h->hook, __ATOMIC_RELEASE);
                       h->patched++;
                   }
               }
               return 0;
           }
           END
+          cat > anim_merge.h <<'END'
+          #pragma once
+          // Lightweight, comment-aware JSON merger for Minecraft Bedrock animation files.
+          // Preserves all unrelated vanilla animations while replacing/inserting override keys.
+          #include <stddef.h>
+          #include <string.h>
+          #include <string>
+          #include <unordered_set>
+          #include <vector>
+
+          namespace hiki_anim {
+
+          struct JsonEntry {
+              std::string key;
+              std::string rawKey;
+              std::string rawValue;
+          };
+
+          static inline bool is_ws(char c) {
+              return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+          }
+
+          static inline void skip_ws_and_comments(const std::string &s, size_t &i) {
+              const size_t n = s.size();
+              while (i < n) {
+                  if (is_ws(s[i])) {
+                      i++;
+                      continue;
+                  }
+                  if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+                      i += 2;
+                      while (i < n && s[i] != '\n') i++;
+                      continue;
+                  }
+                  if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+                      i += 2;
+                      while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+                      i = (i + 1 < n) ? (i + 2) : n;
+                      continue;
+                  }
+                  break;
+              }
+          }
+
+          static inline bool parse_json_string(const std::string &s, size_t &i, std::string &out, std::string *rawOut) {
+              const size_t n = s.size();
+              if (i >= n || s[i] != '"') return false;
+              const size_t start = i;
+              out.clear();
+              i++;
+              while (i < n) {
+                  const char c = s[i++];
+                  if (c == '\\') {
+                      if (i >= n) return false;
+                      const char e = s[i++];
+                      switch (e) {
+                          case '"': out.push_back('"'); break;
+                          case '\\': out.push_back('\\'); break;
+                          case '/': out.push_back('/'); break;
+                          case 'b': out.push_back('\b'); break;
+                          case 'f': out.push_back('\f'); break;
+                          case 'n': out.push_back('\n'); break;
+                          case 'r': out.push_back('\r'); break;
+                          case 't': out.push_back('\t'); break;
+                          default: out.push_back(e); break;
+                      }
+                      continue;
+                  }
+                  if (c == '"') {
+                      if (rawOut) *rawOut = s.substr(start, i - start);
+                      return true;
+                  }
+                  out.push_back(c);
+              }
+              return false;
+          }
+
+          static inline bool skip_json_string(const std::string &s, size_t &i) {
+              const size_t n = s.size();
+              if (i >= n || s[i] != '"') return false;
+              i++;
+              while (i < n) {
+                  const char c = s[i++];
+                  if (c == '\\') {
+                      if (i >= n) return false;
+                      i++;
+                      continue;
+                  }
+                  if (c == '"') return true;
+              }
+              return false;
+          }
+
+          static inline bool skip_json_value(const std::string &s, size_t &i, size_t *outStart, size_t *outEnd) {
+              skip_ws_and_comments(s, i);
+              const size_t n = s.size();
+              if (i >= n) return false;
+              const size_t start = i;
+              const char ch = s[i];
+              if (ch == '{' || ch == '[') {
+                  int depth = 0;
+                  while (i < n) {
+                      const char c = s[i];
+                      if (c == '"') {
+                          if (!skip_json_string(s, i)) return false;
+                          continue;
+                      }
+                      if (i + 1 < n && c == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) {
+                          skip_ws_and_comments(s, i);
+                          continue;
+                      }
+                      if (c == '{' || c == '[') {
+                          depth++;
+                      } else if (c == '}' || c == ']') {
+                          depth--;
+                          if (depth == 0) {
+                              i++;
+                              if (outStart) *outStart = start;
+                              if (outEnd) *outEnd = i;
+                              return true;
+                          }
+                          if (depth < 0) return false;
+                      }
+                      i++;
+                  }
+                  return false;
+              }
+              if (ch == '"') {
+                  if (!skip_json_string(s, i)) return false;
+                  if (outStart) *outStart = start;
+                  if (outEnd) *outEnd = i;
+                  return true;
+              }
+              while (i < n) {
+                  const char c = s[i];
+                  if (c == ',' || c == '}' || c == ']' || is_ws(c)) break;
+                  if (i + 1 < n && c == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) break;
+                  i++;
+              }
+              if (i == start) return false;
+              if (outStart) *outStart = start;
+              if (outEnd) *outEnd = i;
+              return true;
+          }
+
+          static inline bool extract_object_entries(
+                  const std::string &s, size_t openBrace, size_t closeBrace, std::vector<JsonEntry> &entries) {
+              entries.clear();
+              if (openBrace >= closeBrace || closeBrace >= s.size() || s[openBrace] != '{' || s[closeBrace] != '}') {
+                  return false;
+              }
+              size_t i = openBrace + 1;
+              while (i < closeBrace) {
+                  skip_ws_and_comments(s, i);
+                  if (i >= closeBrace) break;
+                  if (s[i] == ',') { // tolerate trailing/extra commas in Bedrock JSON
+                      i++;
+                      continue;
+                  }
+                  JsonEntry e;
+                  if (!parse_json_string(s, i, e.key, &e.rawKey)) return false;
+                  skip_ws_and_comments(s, i);
+                  if (i >= closeBrace || s[i] != ':') return false;
+                  i++;
+                  size_t valStart = 0, valEnd = 0;
+                  if (!skip_json_value(s, i, &valStart, &valEnd)) return false;
+                  if (valEnd > closeBrace) return false;
+                  e.rawValue = s.substr(valStart, valEnd - valStart);
+                  entries.push_back(e);
+                  skip_ws_and_comments(s, i);
+                  if (i < closeBrace && s[i] == ',') i++;
+              }
+              return true;
+          }
+
+          static inline bool find_animations_object(const std::string &s, size_t &outOpen, size_t &outClose) {
+              size_t i = 0;
+              if (s.size() >= 3 &&
+                  static_cast<unsigned char>(s[0]) == 0xEF &&
+                  static_cast<unsigned char>(s[1]) == 0xBB &&
+                  static_cast<unsigned char>(s[2]) == 0xBF) {
+                  i = 3;
+              }
+              skip_ws_and_comments(s, i);
+              if (i >= s.size() || s[i] != '{') return false;
+              i++;
+              while (i < s.size()) {
+                  skip_ws_and_comments(s, i);
+                  if (i >= s.size()) return false;
+                  if (s[i] == '}') return false;
+                  if (s[i] == ',') {
+                      i++;
+                      continue;
+                  }
+                  std::string key;
+                  if (!parse_json_string(s, i, key, nullptr)) return false;
+                  skip_ws_and_comments(s, i);
+                  if (i >= s.size() || s[i] != ':') return false;
+                  i++;
+                  size_t valStart = 0, valEnd = 0;
+                  if (!skip_json_value(s, i, &valStart, &valEnd)) return false;
+                  if (key == "animations" && valStart < valEnd && s[valStart] == '{' && s[valEnd - 1] == '}') {
+                      outOpen = valStart;
+                      outClose = valEnd - 1;
+                      return true;
+                  }
+                  skip_ws_and_comments(s, i);
+                  if (i < s.size() && s[i] == ',') i++;
+              }
+              return false;
+          }
+
+          static inline bool merge_animation_json(
+                  const std::string &orig, const std::string &ovr, std::string &outMerged) {
+              if (ovr.empty()) return false;
+              size_t ovrOpen = 0, ovrClose = 0;
+              if (!find_animations_object(ovr, ovrOpen, ovrClose)) return false;
+              std::vector<JsonEntry> ovrEntries;
+              if (!extract_object_entries(ovr, ovrOpen, ovrClose, ovrEntries) || ovrEntries.empty()) {
+                  return false;
+              }
+
+              size_t origOpen = 0, origClose = 0;
+              if (!find_animations_object(orig, origOpen, origClose)) return false;
+              std::vector<JsonEntry> origEntries;
+              if (!extract_object_entries(orig, origOpen, origClose, origEntries)) {
+                  return false;
+              }
+
+              std::unordered_set<std::string> ovrKeys;
+              ovrKeys.reserve(ovrEntries.size());
+              for (size_t i = 0; i < ovrEntries.size(); i++) {
+                  ovrKeys.insert(ovrEntries[i].key);
+              }
+
+              // Strip UTF-8 BOM if present at start of orig
+              size_t prefixStart = 0;
+              if (orig.size() >= 3 &&
+                  static_cast<unsigned char>(orig[0]) == 0xEF &&
+                  static_cast<unsigned char>(orig[1]) == 0xBB &&
+                  static_cast<unsigned char>(orig[2]) == 0xBF) {
+                  prefixStart = 3;
+              }
+
+              outMerged.clear();
+              outMerged.reserve(orig.size() + ovr.size() + 64);
+              outMerged.append(orig, prefixStart, origOpen - prefixStart + 1);
+              outMerged.push_back('\n');
+
+              bool first = true;
+              for (size_t i = 0; i < origEntries.size(); i++) {
+                  if (ovrKeys.count(origEntries[i].key) != 0) continue;
+                  if (!first) outMerged.append(",\n");
+                  first = false;
+                  outMerged.append("    ");
+                  outMerged.append(origEntries[i].rawKey);
+                  outMerged.append(": ");
+                  outMerged.append(origEntries[i].rawValue);
+              }
+              for (size_t i = 0; i < ovrEntries.size(); i++) {
+                  if (!first) outMerged.append(",\n");
+                  first = false;
+                  outMerged.append("    ");
+                  outMerged.append(ovrEntries[i].rawKey);
+                  outMerged.append(": ");
+                  outMerged.append(ovrEntries[i].rawValue);
+              }
+              outMerged.append("\n  ");
+              outMerged.append(orig, origClose, orig.size() - origClose);
+              return true;
+          }
+
+          static inline bool ends_with(const char *str, const char *suffix) {
+              if (!str || !suffix) return false;
+              const size_t slen = strlen(str);
+              const size_t xlen = strlen(suffix);
+              if (slen < xlen) return false;
+              return strcmp(str + slen - xlen, suffix) == 0;
+          }
+
+          // 0 = none, 1 = player_firstperson, 2 = humanoid, 3 = player (3rd person)
+          static inline int classify_anim_asset_path(const char *filename) {
+              if (!filename || !filename[0]) return 0;
+              if (strstr(filename, "behavior_packs/")) return 0;
+              if (ends_with(filename, "/animations/player_firstperson.animation.json")
+                  || strcmp(filename, "animations/player_firstperson.animation.json") == 0) {
+                  return 1;
+              }
+              if (ends_with(filename, "/animations/humanoid.animation.json")
+                  || strcmp(filename, "animations/humanoid.animation.json") == 0) {
+                  return 2;
+              }
+              if (ends_with(filename, "/animations/player.animation.json")
+                  || strcmp(filename, "animations/player.animation.json") == 0) {
+                  return 3;
+              }
+              return 0;
+          }
+
+          } // namespace hiki_anim
+          END
           cat > fps.cpp <<'END'
-          // HIKI Client native OpenGL ES 3.0 post-processing, gyroscope screen tilt & frame telemetry hook.
-          // Wraps the game's eglSwapBuffers import via GOT patching (see got_hook.h).
+          // HIKI Client native OpenGL ES 3.0 post-processing, direct animation asset injection & frame telemetry hook.
+          // Wraps eglSwapBuffers and AAssetManager/AAsset imports via GOT patching (see got_hook.h).
           #include <EGL/egl.h>
           #include <GLES3/gl3.h>
+          #include <android/asset_manager.h>
+          #include <android/log.h>
           #include <jni.h>
-          #include <atomic>
+          #include <limits.h>
           #include <math.h>
           #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/syscall.h>
           #include <time.h>
+          #include <unistd.h>
+          #include <atomic>
+          #include <mutex>
+          #include <string>
+          #include <unordered_map>
+          #include <vector>
           #include "got_hook.h"
+          #include "anim_merge.h"
+
+          #ifndef MFD_CLOEXEC
+          #define MFD_CLOEXEC 0x0001U
+          #endif
 
           typedef unsigned int (*Swap)(void *, void *);
           static void *original = nullptr;
@@ -687,13 +1014,511 @@ jobs:
               return reinterpret_cast<Swap>(original)(display, surface);
           }
 
+          // ============================================================
+          // Direct in-game animation injection (zero resource pack!)
+          // Intercepts AAssetManager_open/AAsset_* calls in libminecraftpe.so
+          // and merges custom sword/eat/place/viewmodel animation JSON directly
+          // into the vanilla JSON bytes read from the APK.
+          // ============================================================
+
+          #define HIKI_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HikiAnim", __VA_ARGS__)
+
+          static std::mutex gHookMutex;
+          static std::mutex gAnimMutex;
+          static std::atomic<int> gAnimEnabled{0};
+          static std::atomic<int> gAnimHookedOpen{0};
+          static std::atomic<int> gAnimHits{0};
+          static std::atomic<int> gFakeCount{0};
+
+          static std::string gOverrideFp;
+          static std::string gOverrideUse;
+          static std::string gOverrideTp;
+          static std::string gLastAnimPath;
+
+          struct FakeAsset {
+              std::vector<uint8_t> data;
+              size_t pos;
+              FakeAsset(std::string &&bytes)
+                  : data(bytes.begin(), bytes.end()), pos(0) {}
+          };
+
+          static std::unordered_map<void *, FakeAsset *> gFakeAssets;
+
+          typedef AAsset *(*FnAAssetManager_open)(AAssetManager *, const char *, int);
+          typedef int (*FnAAsset_read)(AAsset *, void *, size_t);
+          typedef off_t (*FnAAsset_seek)(AAsset *, off_t, int);
+          typedef off64_t (*FnAAsset_seek64)(AAsset *, off64_t, int);
+          typedef void (*FnAAsset_close)(AAsset *);
+          typedef const void *(*FnAAsset_getBuffer)(AAsset *);
+          typedef off_t (*FnAAsset_getLength)(AAsset *);
+          typedef off64_t (*FnAAsset_getLength64)(AAsset *);
+          typedef off_t (*FnAAsset_getRemainingLength)(AAsset *);
+          typedef off64_t (*FnAAsset_getRemainingLength64)(AAsset *);
+          typedef int (*FnAAsset_openFileDescriptor)(AAsset *, off_t *, off_t *);
+          typedef int (*FnAAsset_openFileDescriptor64)(AAsset *, off64_t *, off64_t *);
+          typedef int (*FnAAsset_isAllocated)(AAsset *);
+
+          static void *origOpen = nullptr;
+          static void *origRead = nullptr;
+          static void *origSeek = nullptr;
+          static void *origSeek64 = nullptr;
+          static void *origClose = nullptr;
+          static void *origGetBuffer = nullptr;
+          static void *origGetLength = nullptr;
+          static void *origGetLength64 = nullptr;
+          static void *origGetRem = nullptr;
+          static void *origGetRem64 = nullptr;
+          static void *origOpenFd = nullptr;
+          static void *origOpenFd64 = nullptr;
+          static void *origIsAlloc = nullptr;
+
+          static inline AAsset *call_orig_open(AAssetManager *mgr, const char *filename, int mode) {
+              void *fn = __atomic_load_n(&origOpen, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAssetManager_open>(fn)(mgr, filename, mode)
+                        : AAssetManager_open(mgr, filename, mode);
+          }
+
+          static inline int call_orig_read(AAsset *asset, void *buf, size_t count) {
+              void *fn = __atomic_load_n(&origRead, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_read>(fn)(asset, buf, count)
+                        : AAsset_read(asset, buf, count);
+          }
+
+          static inline off_t call_orig_seek(AAsset *asset, off_t offset, int whence) {
+              void *fn = __atomic_load_n(&origSeek, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_seek>(fn)(asset, offset, whence)
+                        : AAsset_seek(asset, offset, whence);
+          }
+
+          static inline off64_t call_orig_seek64(AAsset *asset, off64_t offset, int whence) {
+              void *fn = __atomic_load_n(&origSeek64, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_seek64>(fn)(asset, offset, whence)
+                        : AAsset_seek64(asset, offset, whence);
+          }
+
+          static inline void call_orig_close(AAsset *asset) {
+              void *fn = __atomic_load_n(&origClose, __ATOMIC_ACQUIRE);
+              if (fn) reinterpret_cast<FnAAsset_close>(fn)(asset);
+              else AAsset_close(asset);
+          }
+
+          static inline const void *call_orig_get_buffer(AAsset *asset) {
+              void *fn = __atomic_load_n(&origGetBuffer, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_getBuffer>(fn)(asset)
+                        : AAsset_getBuffer(asset);
+          }
+
+          static inline off_t call_orig_get_length(AAsset *asset) {
+              void *fn = __atomic_load_n(&origGetLength, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_getLength>(fn)(asset)
+                        : AAsset_getLength(asset);
+          }
+
+          static inline off64_t call_orig_get_length64(AAsset *asset) {
+              void *fn = __atomic_load_n(&origGetLength64, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_getLength64>(fn)(asset)
+                        : AAsset_getLength64(asset);
+          }
+
+          static inline off_t call_orig_get_rem(AAsset *asset) {
+              void *fn = __atomic_load_n(&origGetRem, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_getRemainingLength>(fn)(asset)
+                        : AAsset_getRemainingLength(asset);
+          }
+
+          static inline off64_t call_orig_get_rem64(AAsset *asset) {
+              void *fn = __atomic_load_n(&origGetRem64, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_getRemainingLength64>(fn)(asset)
+                        : AAsset_getRemainingLength64(asset);
+          }
+
+          static inline int call_orig_open_fd(AAsset *asset, off_t *outStart, off_t *outLength) {
+              void *fn = __atomic_load_n(&origOpenFd, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_openFileDescriptor>(fn)(asset, outStart, outLength)
+                        : AAsset_openFileDescriptor(asset, outStart, outLength);
+          }
+
+          static inline int call_orig_open_fd64(AAsset *asset, off64_t *outStart, off64_t *outLength) {
+              void *fn = __atomic_load_n(&origOpenFd64, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_openFileDescriptor64>(fn)(asset, outStart, outLength)
+                        : AAsset_openFileDescriptor64(asset, outStart, outLength);
+          }
+
+          static inline int call_orig_is_alloc(AAsset *asset) {
+              void *fn = __atomic_load_n(&origIsAlloc, __ATOMIC_ACQUIRE);
+              return fn ? reinterpret_cast<FnAAsset_isAllocated>(fn)(asset)
+                        : AAsset_isAllocated(asset);
+          }
+
+          static FakeAsset *lookup_fake(AAsset *asset) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) return nullptr;
+              std::lock_guard<std::mutex> lock(gAnimMutex);
+              auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+              return it == gFakeAssets.end() ? nullptr : it->second;
+          }
+
+          static bool read_real_asset_all(AAsset *realAsset, std::string &out) {
+              static const int64_t kMaxAssetBytes = 8 * 1024 * 1024;
+              const off64_t len = call_orig_get_length64(realAsset);
+              if (len < 0 || len > kMaxAssetBytes) return false;
+              out.clear();
+              if (len > 0) {
+                  const void *buf = call_orig_get_buffer(realAsset);
+                  if (buf) {
+                      out.assign(reinterpret_cast<const char *>(buf), static_cast<size_t>(len));
+                      return true;
+                  }
+                  out.resize(static_cast<size_t>(len));
+                  size_t total = 0;
+                  while (total < static_cast<size_t>(len)) {
+                      int r = call_orig_read(realAsset, &out[total], static_cast<size_t>(len) - total);
+                      if (r <= 0) break;
+                      total += static_cast<size_t>(r);
+                  }
+                  out.resize(total);
+                  return total > 0;
+              }
+              char chunk[4096];
+              while (static_cast<int64_t>(out.size()) < kMaxAssetBytes) {
+                  int r = call_orig_read(realAsset, chunk, sizeof(chunk));
+                  if (r <= 0) break;
+                  out.append(chunk, static_cast<size_t>(r));
+              }
+              return !out.empty();
+          }
+
+          static int make_memfd_for_asset(const FakeAsset *fa) {
+          #ifdef __NR_memfd_create
+              int fd = static_cast<int>(syscall(__NR_memfd_create, "hiki_anim", MFD_CLOEXEC));
+              if (fd < 0) return -1;
+              size_t written = 0;
+              while (written < fa->data.size()) {
+                  ssize_t w = write(fd, fa->data.data() + written, fa->data.size() - written);
+                  if (w <= 0) { close(fd); return -1; }
+                  written += static_cast<size_t>(w);
+              }
+              if (lseek(fd, 0, SEEK_SET) != 0) { close(fd); return -1; }
+              return fd;
+          #else
+              (void)fa;
+              return -1;
+          #endif
+          }
+
+          static AAsset *hook_AAssetManager_open(AAssetManager *mgr, const char *filename, int mode) {
+              if (!filename || gAnimEnabled.load(std::memory_order_acquire) == 0) {
+                  return call_orig_open(mgr, filename, mode);
+              }
+              const int kind = hiki_anim::classify_anim_asset_path(filename);
+              if (kind == 0) {
+                  return call_orig_open(mgr, filename, mode);
+              }
+              std::string ovrCopy;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  if (kind == 1) ovrCopy = gOverrideFp;
+                  else if (kind == 2) ovrCopy = gOverrideUse;
+                  else if (kind == 3) ovrCopy = gOverrideTp;
+              }
+              if (ovrCopy.empty()) {
+                  return call_orig_open(mgr, filename, mode);
+              }
+
+              AAsset *realAsset = call_orig_open(mgr, filename, AASSET_MODE_BUFFER);
+              if (!realAsset) {
+                  return call_orig_open(mgr, filename, mode);
+              }
+              std::string origBytes;
+              const bool readOk = read_real_asset_all(realAsset, origBytes);
+              call_orig_close(realAsset);
+              if (!readOk) {
+                  return call_orig_open(mgr, filename, mode);
+              }
+
+              std::string merged;
+              if (!hiki_anim::merge_animation_json(origBytes, ovrCopy, merged)) {
+                  HIKI_LOGI("merge skipped (unexpected JSON structure) for %s", filename);
+                  return call_orig_open(mgr, filename, mode);
+              }
+
+              FakeAsset *fa = new FakeAsset(std::move(merged));
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  gFakeAssets[reinterpret_cast<void *>(fa)] = fa;
+                  gLastAnimPath = filename;
+              }
+              gFakeCount.fetch_add(1, std::memory_order_release);
+              gAnimHits.fetch_add(1, std::memory_order_relaxed);
+              HIKI_LOGI("injected direct anim asset (%d): %s (%zu bytes)", kind, filename, fa->data.size());
+              return reinterpret_cast<AAsset *>(fa);
+          }
+
+          static int hook_AAsset_read(AAsset *asset, void *buf, size_t count) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  return call_orig_read(asset, buf, count);
+              }
+              bool found = false;
+              int copied = 0;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      found = true;
+                      if (!buf) return -1;
+                      FakeAsset *fa = it->second;
+                      const size_t avail = fa->data.size() > fa->pos ? (fa->data.size() - fa->pos) : 0;
+                      size_t n = count < avail ? count : avail;
+                      if (n > static_cast<size_t>(INT_MAX)) n = static_cast<size_t>(INT_MAX);
+                      if (n > 0) {
+                          memcpy(buf, fa->data.data() + fa->pos, n);
+                          fa->pos += n;
+                      }
+                      copied = static_cast<int>(n);
+                  }
+              }
+              return found ? copied : call_orig_read(asset, buf, count);
+          }
+
+          static off_t hook_AAsset_seek(AAsset *asset, off_t offset, int whence) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  return call_orig_seek(asset, offset, whence);
+              }
+              bool found = false;
+              off_t res = static_cast<off_t>(-1);
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      found = true;
+                      FakeAsset *fa = it->second;
+                      int64_t target = 0;
+                      if (whence == SEEK_SET) target = static_cast<int64_t>(offset);
+                      else if (whence == SEEK_CUR) target = static_cast<int64_t>(fa->pos) + static_cast<int64_t>(offset);
+                      else if (whence == SEEK_END) target = static_cast<int64_t>(fa->data.size()) + static_cast<int64_t>(offset);
+                      else return static_cast<off_t>(-1);
+                      if (target < 0 || target > static_cast<int64_t>(fa->data.size())) return static_cast<off_t>(-1);
+                      fa->pos = static_cast<size_t>(target);
+                      res = static_cast<off_t>(fa->pos);
+                  }
+              }
+              return found ? res : call_orig_seek(asset, offset, whence);
+          }
+
+          static off64_t hook_AAsset_seek64(AAsset *asset, off64_t offset, int whence) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  return call_orig_seek64(asset, offset, whence);
+              }
+              bool found = false;
+              off64_t res = static_cast<off64_t>(-1);
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      found = true;
+                      FakeAsset *fa = it->second;
+                      int64_t target = 0;
+                      if (whence == SEEK_SET) target = static_cast<int64_t>(offset);
+                      else if (whence == SEEK_CUR) target = static_cast<int64_t>(fa->pos) + static_cast<int64_t>(offset);
+                      else if (whence == SEEK_END) target = static_cast<int64_t>(fa->data.size()) + static_cast<int64_t>(offset);
+                      else return static_cast<off64_t>(-1);
+                      if (target < 0 || target > static_cast<int64_t>(fa->data.size())) return static_cast<off64_t>(-1);
+                      fa->pos = static_cast<size_t>(target);
+                      res = static_cast<off64_t>(fa->pos);
+                  }
+              }
+              return found ? res : call_orig_seek64(asset, offset, whence);
+          }
+
+          static void hook_AAsset_close(AAsset *asset) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  call_orig_close(asset);
+                  return;
+              }
+              FakeAsset *toDelete = nullptr;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      toDelete = it->second;
+                      gFakeAssets.erase(it);
+                      gFakeCount.fetch_sub(1, std::memory_order_release);
+                  }
+              }
+              if (toDelete) {
+                  delete toDelete;
+                  return;
+              }
+              call_orig_close(asset);
+          }
+
+          static const void *hook_AAsset_getBuffer(AAsset *asset) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_get_buffer(asset);
+              return fa->data.data();
+          }
+
+          static off_t hook_AAsset_getLength(AAsset *asset) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_get_length(asset);
+              return static_cast<off_t>(fa->data.size());
+          }
+
+          static off64_t hook_AAsset_getLength64(AAsset *asset) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_get_length64(asset);
+              return static_cast<off64_t>(fa->data.size());
+          }
+
+          static off_t hook_AAsset_getRemainingLength(AAsset *asset) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  return call_orig_get_rem(asset);
+              }
+              bool found = false;
+              off_t res = 0;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      found = true;
+                      FakeAsset *fa = it->second;
+                      const size_t rem = fa->data.size() > fa->pos ? (fa->data.size() - fa->pos) : 0;
+                      res = static_cast<off_t>(rem);
+                  }
+              }
+              return found ? res : call_orig_get_rem(asset);
+          }
+
+          static off64_t hook_AAsset_getRemainingLength64(AAsset *asset) {
+              if (!asset || gFakeCount.load(std::memory_order_acquire) == 0) {
+                  return call_orig_get_rem64(asset);
+              }
+              bool found = false;
+              off64_t res = 0;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  auto it = gFakeAssets.find(reinterpret_cast<void *>(asset));
+                  if (it != gFakeAssets.end()) {
+                      found = true;
+                      FakeAsset *fa = it->second;
+                      const size_t rem = fa->data.size() > fa->pos ? (fa->data.size() - fa->pos) : 0;
+                      res = static_cast<off64_t>(rem);
+                  }
+              }
+              return found ? res : call_orig_get_rem64(asset);
+          }
+
+          static int hook_AAsset_openFileDescriptor(AAsset *asset, off_t *outStart, off_t *outLength) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_open_fd(asset, outStart, outLength);
+              int fd = make_memfd_for_asset(fa);
+              if (fd >= 0) {
+                  if (outStart) *outStart = 0;
+                  if (outLength) *outLength = static_cast<off_t>(fa->data.size());
+              }
+              return fd;
+          }
+
+          static int hook_AAsset_openFileDescriptor64(AAsset *asset, off64_t *outStart, off64_t *outLength) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_open_fd64(asset, outStart, outLength);
+              int fd = make_memfd_for_asset(fa);
+              if (fd >= 0) {
+                  if (outStart) *outStart = 0;
+                  if (outLength) *outLength = static_cast<off64_t>(fa->data.size());
+              }
+              return fd;
+          }
+
+          static int hook_AAsset_isAllocated(AAsset *asset) {
+              FakeAsset *fa = lookup_fake(asset);
+              if (!fa) return call_orig_is_alloc(asset);
+              return 1;
+          }
+
+          static int install_anim_hooks_locked() {
+              Hook hooks[] = {
+                  {"AAssetManager_open", "/data/", reinterpret_cast<void *>(&hook_AAssetManager_open), &origOpen, 0},
+                  {"AAsset_read", "/data/", reinterpret_cast<void *>(&hook_AAsset_read), &origRead, 0},
+                  {"AAsset_seek", "/data/", reinterpret_cast<void *>(&hook_AAsset_seek), &origSeek, 0},
+                  {"AAsset_seek64", "/data/", reinterpret_cast<void *>(&hook_AAsset_seek64), &origSeek64, 0},
+                  {"AAsset_close", "/data/", reinterpret_cast<void *>(&hook_AAsset_close), &origClose, 0},
+                  {"AAsset_getBuffer", "/data/", reinterpret_cast<void *>(&hook_AAsset_getBuffer), &origGetBuffer, 0},
+                  {"AAsset_getLength", "/data/", reinterpret_cast<void *>(&hook_AAsset_getLength), &origGetLength, 0},
+                  {"AAsset_getLength64", "/data/", reinterpret_cast<void *>(&hook_AAsset_getLength64), &origGetLength64, 0},
+                  {"AAsset_getRemainingLength", "/data/", reinterpret_cast<void *>(&hook_AAsset_getRemainingLength), &origGetRem, 0},
+                  {"AAsset_getRemainingLength64", "/data/", reinterpret_cast<void *>(&hook_AAsset_getRemainingLength64), &origGetRem64, 0},
+                  {"AAsset_openFileDescriptor", "/data/", reinterpret_cast<void *>(&hook_AAsset_openFileDescriptor), &origOpenFd, 0},
+                  {"AAsset_openFileDescriptor64", "/data/", reinterpret_cast<void *>(&hook_AAsset_openFileDescriptor64), &origOpenFd64, 0},
+                  {"AAsset_isAllocated", "/data/", reinterpret_cast<void *>(&hook_AAsset_isAllocated), &origIsAlloc, 0},
+              };
+              for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+                  dl_iterate_phdr(patch_library, &hooks[i]);
+              }
+              if (hooks[0].patched > 0) {
+                  const int totalOpen = gAnimHookedOpen.fetch_add(hooks[0].patched, std::memory_order_relaxed) + hooks[0].patched;
+                  HIKI_LOGI("hooked AAssetManager_open slots: %d (total=%d)", hooks[0].patched, totalOpen);
+              }
+              return gAnimHookedOpen.load(std::memory_order_relaxed);
+          }
+
+          static std::string jstring_to_utf8(JNIEnv *env, jstring js) {
+              if (!js) return std::string();
+              const char *chars = env->GetStringUTFChars(js, nullptr);
+              if (!chars) return std::string();
+              std::string out(chars);
+              env->ReleaseStringUTFChars(js, chars);
+              return out;
+          }
+
           static int total = 0;
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_hook(JNIEnv *, jclass) {
+              std::lock_guard<std::mutex> lock(gHookMutex);
               Hook h = {"eglSwapBuffers", "/data/", reinterpret_cast<void *>(&counted_swap), &original, 0};
               dl_iterate_phdr(patch_library, &h);
               total += h.patched;
+              install_anim_hooks_locked();
               return total;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_hookAnim(JNIEnv *, jclass) {
+              std::lock_guard<std::mutex> lock(gHookMutex);
+              return install_anim_hooks_locked();
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setAnimJson(
+                  JNIEnv *env, jclass, jint enabled, jstring firstPerson, jstring useItem, jstring thirdPerson) {
+              std::string fp = jstring_to_utf8(env, firstPerson);
+              std::string use = jstring_to_utf8(env, useItem);
+              std::string tp = jstring_to_utf8(env, thirdPerson);
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  gOverrideFp = std::move(fp);
+                  gOverrideUse = std::move(use);
+                  gOverrideTp = std::move(tp);
+              }
+              gAnimEnabled.store(enabled ? 1 : 0, std::memory_order_release);
+          }
+
+          // Writes [hookedOpenSlots, injectedFileCount, enabled] into out3; returns injectedFileCount.
+          extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_getAnimStatus(JNIEnv *env, jclass, jintArray out3) {
+              const int hooked = gAnimHookedOpen.load(std::memory_order_relaxed);
+              const int hits = gAnimHits.load(std::memory_order_relaxed);
+              const int on = gAnimEnabled.load(std::memory_order_relaxed);
+              if (out3 && env->GetArrayLength(out3) >= 3) {
+                  jint buf[3] = { hooked, hits, on };
+                  env->SetIntArrayRegion(out3, 0, 3, buf);
+              }
+              return hits;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL Java_com_hiki_client_NativeFps_getLastAnimPath(JNIEnv *env, jclass) {
+              std::string path;
+              {
+                  std::lock_guard<std::mutex> lock(gAnimMutex);
+                  path = gLastAnimPath;
+              }
+              return env->NewStringUTF(path.c_str());
           }
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_take(JNIEnv *, jclass) {
@@ -721,7 +1546,7 @@ jobs:
           }
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_apiVersion(JNIEnv *, jclass) {
-              return 4;
+              return 5;
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setBoost(JNIEnv *, jclass, jint unlockVsync) {
@@ -787,7 +1612,7 @@ jobs:
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++" \
             -shared -fPIC -O2 -std=c++11 -static-libstdc++ \
             -Wl,-z,max-page-size=16384 \
-            fps.cpp -o libhikifps.so -lEGL -lGLESv3 -lm
+            fps.cpp -o libhikifps.so -lEGL -lGLESv3 -landroid -llog -lm
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded libhikifps.so
           ls -lh libhikifps.so
       - uses: actions/upload-artifact@v4
