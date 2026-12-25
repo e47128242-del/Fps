@@ -90,6 +90,8 @@ jobs:
           static std::atomic<int64_t> gMinUs{0};
           static std::atomic<int64_t> gMaxUs{0};
           static std::atomic<int> gFpsCap{0}; // 0 = unlimited
+          static std::atomic<int> gUnlockVsync{1}; // 1 = eglSwapInterval(0) FPS boost
+          static std::atomic<bool> gAnyPost{false}; // fast-path bypass when zero post effects are active
 
           // Effect targets (set from Java UI / sensor thread)
           static std::atomic<float> gZoomTarget{1.0f};
@@ -528,6 +530,13 @@ jobs:
                   glUniform2f(uTiltShift, p.tiltShiftX, p.tiltShiftY);
                   glUniform1f(uAspect, aspect);
                   glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                  // Hint TBDR mobile GPUs (Adreno/Mali) to discard transient source copy without writing back to RAM
+                  if (inputTex == srcTex) {
+                      const GLenum att = GL_COLOR_ATTACHMENT0;
+                      glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
+                      glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &att);
+                  }
               }
 
               // Restore GL state
@@ -547,11 +556,48 @@ jobs:
               for (int i = 0; i < 6; i++) { if (was[i]) glEnable(caps[i]); }
           }
 
+          static void recompute_any_post() {
+              const bool active = gZoomTarget.load(std::memory_order_relaxed) > 1.002f
+                  || gLightTarget.load(std::memory_order_relaxed) > 0.002f
+                  || gBlur.load(std::memory_order_relaxed) > 0.002f
+                  || fabsf(gTiltRollDeg.load(std::memory_order_relaxed)) > 0.05f
+                  || fabsf(gTiltShiftX.load(std::memory_order_relaxed)) > 0.0005f
+                  || fabsf(gTiltShiftY.load(std::memory_order_relaxed)) > 0.0005f
+                  || fabsf(gSaturation.load(std::memory_order_relaxed) - 1.0f) > 0.005f
+                  || fabsf(gContrast.load(std::memory_order_relaxed) - 1.0f) > 0.005f
+                  || gSharpness.load(std::memory_order_relaxed) > 0.002f
+                  || gVignette.load(std::memory_order_relaxed) > 0.002f
+                  || gChromatic.load(std::memory_order_relaxed) > 0.002f
+                  || gNightVis.load(std::memory_order_relaxed) > 0.002f
+                  || gGrayscale.load(std::memory_order_relaxed) > 0.002f
+                  || gSepia.load(std::memory_order_relaxed) > 0.002f
+                  || gScanlines.load(std::memory_order_relaxed) > 0.002f
+                  || fabsf(gWarmth.load(std::memory_order_relaxed)) > 0.005f
+                  || gPixelate.load(std::memory_order_relaxed) > 1.5f
+                  || gTintAmount.load(std::memory_order_relaxed) > 0.002f
+                  || gInvert.load(std::memory_order_relaxed) != 0;
+              gAnyPost.store(active, std::memory_order_relaxed);
+          }
+
           static unsigned int counted_swap(void *display, void *surface) {
               static double lastSec = 0.0;
               static int64_t nextFrameNs = 0;
               static float curZoom = 1.0f, curLight = 0.0f, curNv = 0.0f;
               static float curRollRad = 0.0f, curShiftX = 0.0f, curShiftY = 0.0f;
+              static void *lastBoostDisplay = nullptr;
+              static void *lastBoostSurface = nullptr;
+              static int lastBoostState = -1;
+
+              // Driver-level VSync unlock boost (applied only once per display/surface change)
+              const int boost = gUnlockVsync.load(std::memory_order_relaxed);
+              if (display && (display != lastBoostDisplay || surface != lastBoostSurface || boost != lastBoostState)) {
+                  if (boost) {
+                      eglSwapInterval(static_cast<EGLDisplay>(display), 0);
+                  }
+                  lastBoostDisplay = display;
+                  lastBoostSurface = surface;
+                  lastBoostState = boost;
+              }
 
               timespec ts;
               clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -589,6 +635,13 @@ jobs:
               }
               lastSec = nowSec;
               gFrames.fetch_add(1, std::memory_order_relaxed);
+
+              // Ultra-fast bypass when no post-processing effect is active or easing
+              const bool settling = curZoom > 1.002f || curLight > 0.002f || curNv > 0.002f
+                  || fabsf(curRollRad) > 0.0008f || fabsf(curShiftX) > 0.0005f || fabsf(curShiftY) > 0.0005f;
+              if (!gAnyPost.load(std::memory_order_relaxed) && !settling) {
+                  return reinterpret_cast<Swap>(original)(display, surface);
+              }
 
               curZoom = ease(curZoom, gZoomTarget.load(std::memory_order_relaxed), dt, 0.12f);
               curLight = ease(curLight, gLightTarget.load(std::memory_order_relaxed), dt, 0.14f);
@@ -668,15 +721,21 @@ jobs:
           }
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_apiVersion(JNIEnv *, jclass) {
-              return 3;
+              return 4;
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setBoost(JNIEnv *, jclass, jint unlockVsync) {
+              gUnlockVsync = unlockVsync ? 1 : 0;
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_zoomTo(JNIEnv *, jclass, jfloat z) {
               gZoomTarget = clampf(z, 1.0f, 8.0f);
+              recompute_any_post();
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_light(JNIEnv *, jclass, jfloat level) {
               gLightTarget = clampf(level, 0.0f, 1.5f);
+              recompute_any_post();
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setGyro(
@@ -686,6 +745,7 @@ jobs:
               gTiltShiftY = clampf(shiftY, -0.08f, 0.08f);
               gTiltAutoZoom = autoZoom ? 1 : 0;
               gTiltTau = clampf(smoothTau, 0.015f, 0.35f);
+              recompute_any_post();
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setPost(
@@ -714,6 +774,7 @@ jobs:
               gScope = scope ? 1 : 0;
               gCrispZoom = crispZoom ? 1 : 0;
               gFpsCap = fpsCap;
+              recompute_any_post();
           }
           END
       - name: Compile libhikifps.so
