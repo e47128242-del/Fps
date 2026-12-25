@@ -1,0 +1,96 @@
+name: hikifps
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write sources
+        run: |
+          cat > got_hook.h <<'END'
+          // Points every GOT slot that imports `name`, in libraries whose path contains `where`, at `hook`. 64-bit ELF only.
+          #include <elf.h>
+          #include <link.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+
+          struct Hook { const char *name, *where; void *hook; void **original; int patched; };
+
+          static int patch_library(struct dl_phdr_info *info, size_t, void *arg) {
+              Hook *h = static_cast<Hook *>(arg);
+              if (!info->dlpi_name || !strstr(info->dlpi_name, h->where) || strstr(info->dlpi_name, "libhikifps")) return 0;
+              const ElfW(Addr) base = info->dlpi_addr;
+              const ElfW(Dyn) *dyn = nullptr;
+              for (int i = 0; i < info->dlpi_phnum; i++)
+                  if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+                      dyn = reinterpret_cast<const ElfW(Dyn) *>(base + info->dlpi_phdr[i].p_vaddr);
+              if (!dyn) return 0;
+              ElfW(Addr) sym = 0, str = 0, rel[2] = {0, 0};
+              size_t size[2] = {0, 0};
+              auto at = [base](ElfW(Addr) p) { return p < base ? base + p : p; }; // bionic leaves these unrelocated
+              for (; dyn->d_tag != DT_NULL; dyn++) {
+                  switch (dyn->d_tag) {
+                      case DT_SYMTAB: sym = at(dyn->d_un.d_ptr); break;
+                      case DT_STRTAB: str = at(dyn->d_un.d_ptr); break;
+                      case DT_JMPREL: rel[0] = at(dyn->d_un.d_ptr); break;
+                      case DT_PLTRELSZ: size[0] = dyn->d_un.d_val; break;
+                      case DT_RELA: rel[1] = at(dyn->d_un.d_ptr); break;
+                      case DT_RELASZ: size[1] = dyn->d_un.d_val; break;
+                  }
+              }
+              if (!sym || !str) return 0;
+              const long page = sysconf(_SC_PAGESIZE);
+              for (int t = 0; t < 2; t++) {
+                  const ElfW(Rela) *r = reinterpret_cast<const ElfW(Rela) *>(rel[t]);
+                  for (size_t i = 0; r && i < size[t] / sizeof(ElfW(Rela)); i++) {
+                      const size_t index = ELF64_R_SYM(r[i].r_info);
+                      if (!index) continue;
+                      const ElfW(Sym) *s = reinterpret_cast<const ElfW(Sym) *>(sym) + index;
+                      if (strcmp(reinterpret_cast<const char *>(str) + s->st_name, h->name) != 0) continue;
+                      void **slot = reinterpret_cast<void **>(base + r[i].r_offset);
+                      if (*slot == h->hook) continue;
+                      void *start = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(slot) & ~(page - 1));
+                      if (mprotect(start, page, PROT_READ | PROT_WRITE) != 0) continue;
+                      if (!*h->original) *h->original = *slot;
+                      *slot = h->hook;
+                      h->patched++;
+                  }
+              }
+              return 0;
+          }
+          END
+          cat > fps.cpp <<'END'
+          // Counts the game's frames by wrapping its eglSwapBuffers import.
+          #include <jni.h>
+          #include <atomic>
+          #include "got_hook.h"
+
+          typedef unsigned int (*Swap)(void *, void *);
+          static void *original = nullptr;
+          static std::atomic<int> frames{0};
+
+          static unsigned int counted_swap(void *display, void *surface) {
+              frames++;
+              return reinterpret_cast<Swap>(original)(display, surface);
+          }
+
+          static int total = 0;
+
+          extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_hook(JNIEnv *, jclass) {
+              Hook h = {"eglSwapBuffers", "/data/", reinterpret_cast<void *>(&counted_swap), &original, 0};
+              dl_iterate_phdr(patch_library, &h);
+              total += h.patched;
+              return total;
+          }
+
+          extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_take(JNIEnv *, jclass) {
+              return frames.exchange(0);
+          }
+          END
+      - name: Compile
+        run: |
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ -shared -fPIC -O2 -std=c++11 -static-libstdc++ fps.cpp -o libhikifps.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libhikifps
+          path: libhikifps.so
