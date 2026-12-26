@@ -1,11 +1,33 @@
 name: hikifps
-on: [push, workflow_dispatch]
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Write sources
+      - name: Verify Ubuntu and NDK
+        shell: bash
         run: |
+          set -euo pipefail
+          echo "Runner: $RUNNER_OS"
+          NDK="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          test -n "$NDK" && test -d "$NDK"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
+
+      - name: Write sources
+        shell: bash
+        run: |
+          set -euo pipefail
           cat > got_hook.h <<'END'
           #pragma once
           // Points every GOT slot that imports `name`, in libraries whose path contains `where`, at `hook`. 64-bit ELF only.
@@ -1603,18 +1625,27 @@ jobs:
           }
           END
       - name: Compile libhikifps.so
+        shell: bash
         run: |
-          NDK="$ANDROID_NDK_LATEST_HOME"
-          if [ -z "$NDK" ]; then
-            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1)"
-          fi
+          set -euo pipefail
+          NDK="$NDK"
           echo "Using NDK: $NDK"
-          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++" \
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          test -x "$CLANG"
+          test -x "$STRIP"
+          test -f fps.cpp
+          test -f got_hook.h
+          test -f anim_merge.h
+          "$CLANG" \
             -shared -fPIC -O2 -std=c++11 -static-libstdc++ \
             -Wl,-z,max-page-size=16384 \
             fps.cpp -o libhikifps.so -lEGL -lGLESv3 -landroid -llog -lm
-          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded libhikifps.so
+          "$STRIP" --strip-unneeded libhikifps.so
+          test -s libhikifps.so
+          file libhikifps.so
           ls -lh libhikifps.so
+          sha256sum libhikifps.so
       - uses: actions/upload-artifact@v4
         with:
           name: libhikifps
