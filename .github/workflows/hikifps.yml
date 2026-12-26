@@ -133,6 +133,15 @@ jobs:
           static std::atomic<int>   gTiltAutoZoom{1};     // 1 = hide black corners automatically
           static std::atomic<float> gTiltTau{0.065f};     // smoothing time constant (seconds)
 
+          // Custom Fog & Custom Enchant Glint targets (v5)
+          static std::atomic<int>   gFogRgb{0x8FB8DE};
+          static std::atomic<float> gFogDensity{0.0f};    // 0..1.0
+          static std::atomic<int>   gFogMode{0};          // 0=horizon, 1=radial, 2=uniform
+          static std::atomic<int>   gGlintRgb{0xA855F7};
+          static std::atomic<float> gGlintBright{0.0f};   // 0..1.0
+          static std::atomic<float> gGlintSpeed{0.5f};    // 0..1.0
+          static std::atomic<int>   gGlintRainbow{0};     // 0 or 1
+
           static float clampf(float v, float lo, float hi) {
               return v < lo ? lo : (v > hi ? hi : v);
           }
@@ -189,7 +198,9 @@ jobs:
               float zoom, light, blur, sat, con, sharp, vig, chrom, nv, gray, sepia, scan, warm, pix, tintAmt;
               float tintR, tintG, tintB;
               float tiltRollRad, tiltShiftX, tiltShiftY;
-              int invert, scope, crisp, tiltAutoZoom;
+              float fogR, fogG, fogB, fogDensity;
+              float glintR, glintG, glintB, glintBright, glintSpeed, timeSec;
+              int invert, scope, crisp, tiltAutoZoom, fogMode, glintRainbow;
           };
 
           static bool needs_post(const PostParams &p) {
@@ -199,7 +210,7 @@ jobs:
                   || p.sharp > 0.002f || p.vig > 0.002f || p.chrom > 0.002f
                   || p.nv > 0.002f || p.gray > 0.002f || p.sepia > 0.002f
                   || p.scan > 0.002f || fabsf(p.warm) > 0.005f || p.pix > 1.5f
-                  || p.tintAmt > 0.002f || p.invert != 0;
+                  || p.tintAmt > 0.002f || p.fogDensity > 0.002f || p.glintBright > 0.002f || p.invert != 0;
           }
 
           static const char *kVS =
@@ -240,6 +251,10 @@ jobs:
               "uniform float uTiltCos,uTiltSin;\n"
               "uniform vec2 uTiltShift;\n"
               "uniform float uAspect;\n"
+              "uniform vec3 uFogColor;\n"
+              "uniform float uFogDensity,uFogMode;\n"
+              "uniform vec3 uGlintColor;\n"
+              "uniform float uGlintBright,uGlintSpeed,uGlintRainbow,uTime;\n"
               "void main(){\n"
               "  vec2 p=vUv-0.5;\n"
               "  vec2 uv;\n"
@@ -323,6 +338,30 @@ jobs:
               "    float dist=length(p*vec2(1.15,1.0));\n"
               "    col*=(1.0-smoothstep(0.35,0.92,dist)*uVig*0.72);\n"
               "  }\n"
+              "  if(!oob&&uFogDensity>0.001){\n"
+              "    float fm=1.0;\n"
+              "    if(uFogMode<0.5){\n"
+              "      fm=smoothstep(0.05,0.92,vUv.y)*0.82+0.12;\n"
+              "    }else if(uFogMode<1.5){\n"
+              "      float fd=length(p*vec2(1.05,1.0));\n"
+              "      fm=smoothstep(0.16,0.78,fd)*0.92+0.06;\n"
+              "    }\n"
+              "    float fl=dot(col,vec3(0.299,0.587,0.114));\n"
+              "    float fAmt=clamp(fm*uFogDensity*(0.72+0.28*fl),0.0,0.88);\n"
+              "    col=mix(col,uFogColor,fAmt);\n"
+              "  }\n"
+              "  if(!oob&&uGlintBright>0.001){\n"
+              "    float spd=0.35+uGlintSpeed*2.2;\n"
+              "    float wave=0.5+0.5*sin((vUv.x*7.5+vUv.y*5.2)-uTime*spd*2.4);\n"
+              "    float band=pow(wave,4.0);\n"
+              "    float edge=smoothstep(0.25,0.82,length(p*vec2(1.1,1.0)));\n"
+              "    vec3 gc=uGlintColor;\n"
+              "    if(uGlintRainbow>0.5){\n"
+              "      float ph=uTime*spd*0.8+(vUv.x+vUv.y)*1.6;\n"
+              "      gc=0.5+0.5*cos(ph+vec3(0.0,2.094,4.188));\n"
+              "    }\n"
+              "    col+=gc*(band*(0.16+0.22*edge)*uGlintBright);\n"
+              "  }\n"
               "  if(uScope>0.5&&uZoom>1.08){\n"
               "    float k=clamp((uZoom-1.08)*1.6,0.0,1.0);\n"
               "    vec2 q=p*vec2(uAspect,1.0);\n"
@@ -348,6 +387,8 @@ jobs:
               static GLint uNv = -1, uGray = -1, uSepia = -1, uScan = -1, uWarm = -1, uPix = -1, uInvert = -1, uScope = -1;
               static GLint uTintColor = -1, uTintAmt = -1;
               static GLint uTiltCos = -1, uTiltSin = -1, uTiltShift = -1, uAspect = -1;
+              static GLint uFogColor = -1, uFogDensity = -1, uFogMode = -1;
+              static GLint uGlintColor = -1, uGlintBright = -1, uGlintSpeed = -1, uGlintRainbow = -1, uTime = -1;
               static GLint bCur = -1, bPrev = -1, bAmt = -1;
 
               EGLint w = 0, h = 0;
@@ -417,6 +458,14 @@ jobs:
                       uTiltSin = glGetUniformLocation(postProg, "uTiltSin");
                       uTiltShift = glGetUniformLocation(postProg, "uTiltShift");
                       uAspect = glGetUniformLocation(postProg, "uAspect");
+                      uFogColor = glGetUniformLocation(postProg, "uFogColor");
+                      uFogDensity = glGetUniformLocation(postProg, "uFogDensity");
+                      uFogMode = glGetUniformLocation(postProg, "uFogMode");
+                      uGlintColor = glGetUniformLocation(postProg, "uGlintColor");
+                      uGlintBright = glGetUniformLocation(postProg, "uGlintBright");
+                      uGlintSpeed = glGetUniformLocation(postProg, "uGlintSpeed");
+                      uGlintRainbow = glGetUniformLocation(postProg, "uGlintRainbow");
+                      uTime = glGetUniformLocation(postProg, "uTime");
                   }
                   if (blurProg) {
                       bCur = glGetUniformLocation(blurProg, "uCur");
@@ -541,6 +590,14 @@ jobs:
                   glUniform1f(uTiltSin, sinf(p.tiltRollRad));
                   glUniform2f(uTiltShift, p.tiltShiftX, p.tiltShiftY);
                   glUniform1f(uAspect, aspect);
+                  glUniform3f(uFogColor, p.fogR, p.fogG, p.fogB);
+                  glUniform1f(uFogDensity, p.fogDensity);
+                  glUniform1f(uFogMode, static_cast<float>(p.fogMode));
+                  glUniform3f(uGlintColor, p.glintR, p.glintG, p.glintB);
+                  glUniform1f(uGlintBright, p.glintBright);
+                  glUniform1f(uGlintSpeed, p.glintSpeed);
+                  glUniform1f(uGlintRainbow, p.glintRainbow ? 1.0f : 0.0f);
+                  glUniform1f(uTime, p.timeSec);
                   glDrawArrays(GL_TRIANGLES, 0, 3);
 
                   // Hint TBDR mobile GPUs (Adreno/Mali) to discard transient source copy without writing back to RAM
@@ -587,6 +644,8 @@ jobs:
                   || fabsf(gWarmth.load(std::memory_order_relaxed)) > 0.005f
                   || gPixelate.load(std::memory_order_relaxed) > 1.5f
                   || gTintAmount.load(std::memory_order_relaxed) > 0.002f
+                  || gFogDensity.load(std::memory_order_relaxed) > 0.002f
+                  || gGlintBright.load(std::memory_order_relaxed) > 0.002f
                   || gInvert.load(std::memory_order_relaxed) != 0;
               gAnyPost.store(active, std::memory_order_relaxed);
           }
@@ -693,6 +752,22 @@ jobs:
               pp.crisp = gCrispZoom.load(std::memory_order_relaxed);
               pp.tiltAutoZoom = gTiltAutoZoom.load(std::memory_order_relaxed);
 
+              const int fogRgb = gFogRgb.load(std::memory_order_relaxed);
+              pp.fogR = ((fogRgb >> 16) & 0xFF) / 255.0f;
+              pp.fogG = ((fogRgb >> 8) & 0xFF) / 255.0f;
+              pp.fogB = (fogRgb & 0xFF) / 255.0f;
+              pp.fogDensity = gFogDensity.load(std::memory_order_relaxed);
+              pp.fogMode = gFogMode.load(std::memory_order_relaxed);
+
+              const int glintRgb = gGlintRgb.load(std::memory_order_relaxed);
+              pp.glintR = ((glintRgb >> 16) & 0xFF) / 255.0f;
+              pp.glintG = ((glintRgb >> 8) & 0xFF) / 255.0f;
+              pp.glintB = (glintRgb & 0xFF) / 255.0f;
+              pp.glintBright = gGlintBright.load(std::memory_order_relaxed);
+              pp.glintSpeed = gGlintSpeed.load(std::memory_order_relaxed);
+              pp.glintRainbow = gGlintRainbow.load(std::memory_order_relaxed);
+              pp.timeSec = static_cast<float>(fmod(nowSec, 3600.0));
+
               if (needs_post(pp)) {
                   apply_post(display, surface, pp);
               }
@@ -733,7 +808,7 @@ jobs:
           }
 
           extern "C" JNIEXPORT jint JNICALL Java_com_hiki_client_NativeFps_apiVersion(JNIEnv *, jclass) {
-              return 4;
+              return 5;
           }
 
           extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setBoost(JNIEnv *, jclass, jint unlockVsync) {
@@ -788,6 +863,23 @@ jobs:
               gFpsCap = fpsCap;
               recompute_any_post();
           }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setFog(
+                  JNIEnv *, jclass, jint fogRgb, jfloat density, jint mode) {
+              gFogRgb = fogRgb & 0xFFFFFF;
+              gFogDensity = clampf(density, 0.0f, 1.0f);
+              gFogMode = (mode < 0 || mode > 2) ? 0 : mode;
+              recompute_any_post();
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_hiki_client_NativeFps_setGlint(
+                  JNIEnv *, jclass, jint glintRgb, jfloat bright, jfloat speed, jint rainbow) {
+              gGlintRgb = glintRgb & 0xFFFFFF;
+              gGlintBright = clampf(bright, 0.0f, 1.0f);
+              gGlintSpeed = clampf(speed, 0.0f, 1.0f);
+              gGlintRainbow = rainbow ? 1 : 0;
+              recompute_any_post();
+          }
           END
       - name: Compile libhikifps.so
         run: |
@@ -806,3 +898,4 @@ jobs:
         with:
           name: libhikifps
           path: libhikifps.so
+
